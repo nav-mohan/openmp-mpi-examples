@@ -370,6 +370,11 @@ int main(void)
     {
         for (int blocky = 4; blocky <=64; blocky += 4)
         {
+            if (blockx * blocky > 1024) 
+            {
+                printf("SKIPPING\n");
+                continue;
+            }
             dim3 block(blockx,blocky);
             dim3 grid((width + block.x - 1) / block.x,
                     (height + block.y - 1) / block.y);

@@ -280,6 +280,7 @@ float benchmark_kernel(const char* label,
 
     CUDA_CHECK(cudaEventRecord(start));
     for (i = 0; i < timed_iters; i++)
+    {
         kernel<<<grid, block>>>(d_N, d_P, width, height);
     CUDA_CHECK(cudaEventRecord(stop));
 

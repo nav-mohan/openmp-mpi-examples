@@ -375,6 +375,9 @@ int main(void)
                 printf("SKIPPING\n");
                 continue;
             }
+            
+            CUDA_CHECK(cudaMemset(d_P, 0xff, Npix * sizeof(float)));
+
             dim3 block(blockx,blocky);
             dim3 grid((width + block.x - 1) / block.x,
                     (height + block.y - 1) / block.y);
@@ -385,6 +388,13 @@ int main(void)
                             d_N, d_P,
                             width, height,
                             3, 20);
+            
+            CUDA_CHECK(cudaMemcpy(h_tmp, d_P,
+                              Npix * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+
+            printf("   diff vs reference: %e\n\n",
+            max_abs_diff(h_ref, h_tmp, Npix));
         }
     }
     printf("Part 1, function_a DONE.\n\n");

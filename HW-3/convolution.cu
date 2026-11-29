@@ -282,6 +282,13 @@ float benchmark_kernel(const char* label,
     for (i = 0; i < timed_iters; i++)
     {
         kernel<<<grid, block>>>(d_N, d_P, width, height);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            printf("%s %d x %d: %.3f ms\n", label, block.x, block.y, -1.0);
+            return -1.0;    
+        }
+    }
     CUDA_CHECK(cudaEventRecord(stop));
 
     CUDA_CHECK(cudaEventSynchronize(stop));
@@ -292,7 +299,7 @@ float benchmark_kernel(const char* label,
 
     total_ms /= timed_iters;
 
-    printf("%s: %.3f ms\n", label, total_ms);
+    printf("%s %d x %d: %.3f ms\n", label, block.x, block.y, total_ms);
     return total_ms;
 }
 

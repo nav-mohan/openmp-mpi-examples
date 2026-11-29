@@ -31,8 +31,15 @@
 #define OPT_TILE_W (OPT_BLOCK_W * OPT_COARSEN_X + 2 * FILTER_RADIUS)
 #define OPT_TILE_H (OPT_BLOCK_H * OPT_COARSEN_Y + 2 * FILTER_RADIUS)
 
+// heavily cached __constant__ memory. read by all threads within a warp
 __constant__ float d_F[FILTER_DIAM * FILTER_DIAM];
 
+
+// each thread computes for one output P[row,col] with N[row,col] as the center
+// each thread reads in teh same filter input d_F[fr,fc]
+// each thread reads multiple values of N, centered around N[row,col]. 
+// neighboring threads read many of the same values from N. 
+//  nearest-neighboring threads read 2r*(2r + 1) of the same values from N where r is filter radius
 __global__
 void function_a(const float *N, float *P, int width, int height)
 {
@@ -56,33 +63,67 @@ void function_a(const float *N, float *P, int width, int height)
     P[row * width + col] = sum;
 }
 
+
+
+
+
+// each block is split into IN_TILE_DIM^2 threads 
+    // ecah thread writes to 1 number in P
+    // 1024 - IN_TILE_DIM^2 threads are idle 
+// each block writes to OUT_TILE_DIM^2 numbers in P
+// to make that output, ecah blcok needs IN_TILE_DIM^2 numbers from N 
+// neighboring entries of P share 2r*(2r+1) entries of N 
+    // thats what this method is trying to capitalize on
+    // each thread loads one number from N into a __shared__ tile
+    // this avoids repeated loads from global memory of N 
+    // and instead relies on block-local memory (__shared__) of tile 
 __global__
 void function_b(const float *N, float *P, int width, int height)
 {
+    // shared between all threads in a block
     __shared__ float tile[IN_TILE_DIM][IN_TILE_DIM];
 
+    // this thread writes to P[global_row,global_col]
     int global_col = blockIdx.x * OUT_TILE_DIM + threadIdx.x - FILTER_RADIUS;
     int global_row = blockIdx.y * OUT_TILE_DIM + threadIdx.y - FILTER_RADIUS;
 
+    // each thread is responsible for loading ONE number into the 
+    // __shared__ tile and its the number that it needs right now 
     if (global_row >= 0 && global_row < height &&
         global_col >= 0 && global_col < width)
         tile[threadIdx.y][threadIdx.x] =
             N[global_row * width + global_col];
-    else
-        tile[threadIdx.y][threadIdx.x] = 0.0f;
+    else 
+        tile[threadIdx.y][threadIdx.x] = 0.0f; // zero-padding if out-of-bounds
 
-    __syncthreads();
+    __syncthreads(); 
+    // ensure that all threads within a block synchronize here
+    // they've all finished loading IN_TILE_DIM^2 numbers from N that they need 
+    // each thread loads just one number but that number is required by atleast 1 
+    // other threads and atmost (2r+1)^2 other threads. corner tiles are needed by 1. 
+    // center tiles are needed by (2r+1)^2. tile[0][0] is used by only thread[r][r]. 
+    // tile[r][r] is used by (2r+1)^2 other threads. REMEMBER: OUT_TILE_DIM is not a free 
+    // choice and OUT_TILE_DIM < IN_TILE_DIM. the thread[0][0] does not do any 
+    // computation. it only loads an element. each ACTIVE-THREAD reads (2r+1)^2 values. 
+    // threads within a block can access __shared__ variable. 
+    // all threads within this block handle this 32x32 INPUT --> 16x16 OUTPUT 
 
+    // each thread starts from a different center N[i,j]
+    // except now we read N[i,j] from the __shared__ tile object 
+    // tile[tRow+r,tCol+r] is the center for this thread 
+    // trow,tcol is the bottom left index of tile and we start looping from there
     int tCol = threadIdx.x - FILTER_RADIUS;
     int tRow = threadIdx.y - FILTER_RADIUS;
 
+    // thread[0][0] fails this condition -- it does not compute. only loads tile[0][0]
     if (tCol >= 0 && tCol < OUT_TILE_DIM &&
         tRow >= 0 && tRow < OUT_TILE_DIM &&
         global_row >= 0 && global_row < height &&
         global_col >= 0 && global_col < width)
     {
         float sum = 0.0f;
-
+        
+        // standard aggregation, except now we fetch N[i,j] from the __shared__ tile object that we populated earlier above
         for (int fr = 0; fr < FILTER_DIAM; fr++)
             for (int fc = 0; fc < FILTER_DIAM; fc++)
                 sum += d_F[fr*FILTER_DIAM + fc] *
@@ -97,6 +138,7 @@ void function_c(const float *N, float *P, int width, int height)
 {
     __shared__ float tile[TILE_DIM][TILE_DIM];
 
+    // this thread is responsible for calculation P[row,col]
     int col = blockIdx.x * TILE_DIM + threadIdx.x;
     int row = blockIdx.y * TILE_DIM + threadIdx.y;
 
@@ -105,28 +147,32 @@ void function_c(const float *N, float *P, int width, int height)
     else
         tile[threadIdx.y][threadIdx.x] = 0.0f;
 
-    __syncthreads();
+    __syncthreads(); // the block has loaded TILE_DIM^2 numbers 
 
     if (row >= height || col >= width) return;
 
     float sum = 0.0f;
 
+    // fr,fc iterates over the filter d_F 
     for (int fr = 0; fr < FILTER_DIAM; fr++) {
         for (int fc = 0; fc < FILTER_DIAM; fc++) {
 
-            int r = row - FILTER_RADIUS + fr;
+            // N[r,c] is the global index of input N
             int c = col - FILTER_RADIUS + fc;
+            int r = row - FILTER_RADIUS + fr;
 
             float val = 0.0f;
 
-            int sRow = threadIdx.y - FILTER_RADIUS + fr;
+            // scol,srow is the __shared__ tile index. 
+            // tile[srow,scol] = N[r,c] if srow < TILE_DIM,scol < TILE_DIM
             int sCol = threadIdx.x - FILTER_RADIUS + fc;
+            int sRow = threadIdx.y - FILTER_RADIUS + fr;
 
             if (sRow >= 0 && sRow < TILE_DIM &&
                 sCol >= 0 && sCol < TILE_DIM)
-                val = tile[sRow][sCol];
+                val = tile[sRow][sCol]; // read from the shared tile 
             else if (r >= 0 && r < height && c >= 0 && c < width)
-                val = N[r * width + c];
+                val = N[r * width + c]; // read from the global N
 
             if (r >= 0 && r < height && c >= 0 && c < width)
                 sum += d_F[fr * FILTER_DIAM + fc] * val;
@@ -313,6 +359,10 @@ int main(void)
                           cudaMemcpyDeviceToHost));
 
     {
+        // funciton_a maps one thread to one output 
+        // so it splits a block into 32x32 threads i.e 1024
+        // the input and output sizes are powers of 2 so its OK. 
+        // each grid is made of ceil(input_size/block_size) blocks
         dim3 block(32, 32);
         dim3 grid((width + block.x - 1) / block.x,
                   (height + block.y - 1) / block.y);
@@ -328,6 +378,11 @@ int main(void)
     }
 
     {
+        // each thread reads 1 number and writes atmost one number 
+        // each block is made of IN_TILE_DIM^2 threads. 
+        // each block reads IN_TILE_DIM^2 numbers and writes OUT_TIME_DIM^2 numbers
+        // OUT_TILE_DIM^2 < IN_TILE_DIM^2 
+        // each grid is made of ceil(IN_TILE_DIM^2/OUT_TILE_DIM^2) blocks
         dim3 block(IN_TILE_DIM, IN_TILE_DIM);
         dim3 grid((width + OUT_TILE_DIM - 1) / OUT_TILE_DIM,
                   (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM);

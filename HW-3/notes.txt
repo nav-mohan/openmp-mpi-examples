@@ -1,0 +1,7 @@
+function_a has (almost) no divergence. all threads go through same path. or atleast 
+all ACTIVE threads do. there are some idle threads which technically are not given 
+the same instruction pointer as the ACTIVE threads but they would have been idle 
+by construction (row > height, col > width) not because they're awaiting another 
+instruction pointer 
+
+

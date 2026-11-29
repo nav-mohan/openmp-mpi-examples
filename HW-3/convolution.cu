@@ -366,6 +366,25 @@ int main(void)
     CUDA_CHECK(cudaMemcpy(h_ref, d_P, Npix * sizeof(float),
                           cudaMemcpyDeviceToHost));
 
+    for (int blockx = 4; blockx <=64; blockx += 4)
+    {
+        for (int blocky = 4; blocky <=64; blocky += 4)
+        {
+            dim3 block(blockx,blocky);
+            dim3 grid((width + block.x - 1) / block.x,
+                    (height + block.y - 1) / block.y);
+
+            const float t = benchmark_kernel("function_a",
+                            function_a,
+                            grid, block,
+                            d_N, d_P,
+                            width, height,
+                            3, 20);
+        }
+    }
+    printf("Part 1, function_a DONE.\n\n");
+    exit(1);
+
     {
         // funciton_a maps one thread to one output 
         // so it splits a block into 32x32 threads i.e 1024

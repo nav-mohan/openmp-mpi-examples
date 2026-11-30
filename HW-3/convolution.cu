@@ -14,22 +14,52 @@
     } while (0)
 
 
-#define FILTER_RADIUS 8
-#define FILTER_DIAM   (2 * FILTER_RADIUS + 1)
+#ifndef FILTER_RADIUS
+    #define FILTER_RADIUS 8
+#endif 
 
-#define IN_TILE_DIM   32
-#define OUT_TILE_DIM  (IN_TILE_DIM - 2 * FILTER_RADIUS)
+#ifndef FILTER_DIAM
+    #define FILTER_DIAM   (2 * FILTER_RADIUS + 1)
+#endif
 
-#define TILE_DIM      32
+#ifndef IN_TILE_DIM
+    #define IN_TILE_DIM   32
+#endif
 
-#define OPT_BLOCK_W   16
-#define OPT_BLOCK_H   16
-#define OPT_COARSEN_X 4
-#define OPT_COARSEN_Y 4
+#ifndef OUT_TILE_DIM
+    #define OUT_TILE_DIM  (IN_TILE_DIM - 2 * FILTER_RADIUS)
+#endif
+
+#ifndef TILE_DIM
+    #define TILE_DIM      32
+#endif
+
+#ifndef OPT_BLOCK_W
+    #define OPT_BLOCK_W   16
+#endif
+
+#ifndef OPT_BLOCK_H
+    #define OPT_BLOCK_H   16
+#endif
+
+#ifndef OPT_COARSEN_X
+    #define OPT_COARSEN_X 4
+#endif
+
+#ifndef OPT_COARSEN_Y
+    #define OPT_COARSEN_Y 4
+#endif
+
 
 // Tile size including halo
-#define OPT_TILE_W (OPT_BLOCK_W * OPT_COARSEN_X + 2 * FILTER_RADIUS)
-#define OPT_TILE_H (OPT_BLOCK_H * OPT_COARSEN_Y + 2 * FILTER_RADIUS)
+#ifndef OPT_TILE_W
+    #define OPT_TILE_W (OPT_BLOCK_W * OPT_COARSEN_X + 2 * FILTER_RADIUS)
+#endif
+
+#ifndef OPT_TILE_H
+    #define OPT_TILE_H (OPT_BLOCK_H * OPT_COARSEN_Y + 2 * FILTER_RADIUS)
+#endif
+
 
 // heavily cached __constant__ memory. read by all threads within a warp
 __constant__ float d_F[FILTER_DIAM * FILTER_DIAM];

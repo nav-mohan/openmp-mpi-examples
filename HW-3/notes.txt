@@ -5,3 +5,52 @@ by construction (row > height, col > width) not because they're awaiting another
 instruction pointer 
 
 
+a warp is 32 consecutive threads of 1 block. 
+block(8,y) has 8 columns and y rows. 
+so in this case, a warp spans 4 rows. 
+each block loads an 8 X y chunk of memory of the image N
+block-0 starts at the top-left corner (col 0, row 0) of the image 
+block-1 starts at column 9, row 0. 
+block-2 starts at column 17, row 0. 
+and so on until the image's 4096 width is covered. this requires 512 blocks
+then block-512 starts at (col 0, row y) i.e one step down from block-0
+
+function_a was swept through different block_x,block_y decomposition of each block
+there are 2 things at play here: 
+	1. coalescing: when the 32 threads in a warp request a continguous chunk of memory from DRAM, the memory fetching can happen in "bursts" to be more efficient. 
+	2. caching: when the next iteration of blocks requests a chunk of memory that was adjacent to the previous iteration of blocks' memory request, the memory is likely to be found in the L1 cache
+so there are 2 things to consider here 
+	1. is each warp requesting a contiguous chunk of memory of the image? 
+	2. when a block requests a chunk of memory, was it adjacent to a chunk of memory already fetched?
+
+coalesicin
+	coalescing explains why block_x = 24,28,36,40,44,48,52,56 have about the same speed as floor[block_x-8/8]
+	those block_x sizes do not perfectly divide image-wifth 4096
+	each row of the image (4096 floats) is a contiguous chunk of memory (assuming grayscale image, 1 pixel = 1 float) 
+	so a warp of 32 threads will end up requesting a non-contiguous chunk of memory of image (last bit of one row of image and first bit of next row image) 
+	so the gpu cannot utilize coalescing to make it efficient
+
+caching
+	caching explain why block_x = 8 was only 2.5x slower than block_x = 32
+	we'd expect it to be 4x slower but likely the next block is accessing memory that was already pre-fetched into the L1 cache by the previous blocks's request
+
+other things to consider: image width and warp size 
+
+image-width = 4096
+	image width (4096) is much larger than blockDim.x, 
+	so consecutive rows of a block are 4096 floats apart. 
+	hence, one warp's request ends up spanning multiple rows of the image i.e cannot be coallesced
+	if block_x = 1024 block_y = 1 then every warp within the block will be accessing one contiguos chunk of image. this will have maximum coallescing and cache hits 
+		but this will be inefficient for convolution with a square filter because the filter needs to operate on multple rows of image
+
+warp-size = 32 explains 
+	why block_y does not matter much
+	the most important thing is whether or not each warp is requesting a continugous chunk of memory of image data
+	the image data is stored in row-major form 
+	the threads are numbered in row-major form 
+		thread_id = threadIdx.y * blockDim.x + threadIdx.x
+	so iterating over the threads matches the iteration order of the image data as well
+	increasing block_y will only increase the number of warps within a block. it does not affect coallescencse nor cache hits 
+	
+
+

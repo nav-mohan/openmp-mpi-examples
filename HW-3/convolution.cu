@@ -410,6 +410,12 @@ int main(void)
     CUDA_CHECK(cudaMemcpy(h_ref, d_P, Npix * sizeof(float),
                           cudaMemcpyDeviceToHost));
 
+
+
+// ############################ PART 1 functoin_d ########################################
+#ifdef PART_1_FUNCTION_A
+{
+    // benchmark results for part 1, function_a
     for (int blockx = 4; blockx <=64; blockx += 4)
     {
         for (int blocky = 4; blocky <=64; blocky += 4)
@@ -435,8 +441,9 @@ int main(void)
             max_abs_diff(h_ref, h_tmp, Npix));
         }
     }
-    printf("Part 1, function_a DONE.\n\n");
-    exit(1);
+}
+exit(0);
+#endif
 
     {
         // funciton_a maps one thread to one output 

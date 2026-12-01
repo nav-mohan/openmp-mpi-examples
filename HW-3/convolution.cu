@@ -300,6 +300,12 @@ float benchmark_kernel(const char* label,
     float total_ms = 0.0f;
     int i;
 
+    if(block.x * block.y > 1024)
+    {
+        printf("%s %d x %d: %.3f ms\n", label, block.x, block.y, -1.0);
+        return -1.0;
+    }
+
     for (i = 0; i < warmup_iters; i++)
         kernel<<<grid, block>>>(d_N, d_P, width, height);
 
@@ -400,12 +406,6 @@ int main(void)
     {
         for (int blocky = 4; blocky <=64; blocky += 4)
         {
-            if (blockx * blocky > 1024) 
-            {
-                printf("SKIPPING\n");
-                continue;
-            }
-            
             CUDA_CHECK(cudaMemset(d_P, 0xff, Npix * sizeof(float)));
 
             dim3 block(blockx,blocky);

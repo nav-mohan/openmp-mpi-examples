@@ -373,8 +373,7 @@ int main(void)
     const int height = 2048*2;
     const size_t Npix = (size_t)width * height;
 
-    printf("Image %dx%d  |  Filter %dx%d\n\n",
-           width, height, FILTER_DIAM, FILTER_DIAM);
+    // printf("Image %dx%d  |  Filter %dx%d\n\n", width, height, FILTER_DIAM, FILTER_DIAM);
 
     float *h_N     = (float*)malloc(Npix * sizeof(float));
     float *h_ref   = (float*)malloc(Npix * sizeof(float));

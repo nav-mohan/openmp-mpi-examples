@@ -474,6 +474,37 @@ exit(0);
 exit(0);
 #endif
 
+// ###################### PART 2 ####################################
+
+#ifdef PART_2_FUNCTION_D
+{
+    dim3 block(OPT_BLOCK_W, OPT_BLOCK_H);
+    dim3 grid((width  + OPT_BLOCK_W * OPT_COARSEN_X - 1) /
+            (OPT_BLOCK_W * OPT_COARSEN_X),
+            (height + OPT_BLOCK_H * OPT_COARSEN_Y - 1) /
+            (OPT_BLOCK_H * OPT_COARSEN_Y));
+
+    CUDA_CHECK(cudaMemset(d_P, 0xff, Npix * sizeof(float)));
+    
+    printf("OPT_COARSEN_X = %d | OPT_COARSEN_Y = %d\n", OPT_COARSEN_X, OPT_COARSEN_Y);
+    benchmark_kernel("function_d",
+                    function_d,
+                    grid, block,
+                    d_N, d_P,
+                    width, height,
+                    WARMUP_ITERS, TIMED_ITERS);
+
+    CUDA_CHECK(cudaMemcpy(h_tmp, d_P,
+                        Npix * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+
+    printf("   diff vs reference: %e\n\n",
+        max_abs_diff(h_ref, h_tmp, Npix));
+}
+exit(0);
+#endif
+
+
 
     {
         // funciton_a maps one thread to one output 

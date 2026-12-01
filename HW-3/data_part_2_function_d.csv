@@ -1,0 +1,17 @@
+function_name,OPT_COARSEN_X,OPT_COARSEN_Y,TIME
+function_d,1,1,10.816
+function_d,2,1,7.432
+function_d,4,1,10.557
+function_d,8,1,38.413
+function_d,1,2,13.411
+function_d,2,2,7.217
+function_d,4,2,11.850
+function_d,8,2,39.789
+function_d,1,4,11.164
+function_d,2,4,8.268
+function_d,4,4,10.244
+function_d,8,4,38.834
+function_d,1,8,10.698
+function_d,2,8,7.075
+function_d,4,8,12.132
+function_d,8,8,compile_error_because_shared_mem_is_48kb

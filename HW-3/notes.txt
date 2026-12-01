@@ -86,3 +86,22 @@ For part1, function_d
 	the __shared__ memory per block has a limit of 48KB
 	so using COARSEN=4 with BLOKC=32 will throw an error "too much shared memory" 
 
+
+part 2, fucntion d 
+	sweep different OPT_COARSEN_X,_Y
+	keep BLOCK_W,_H = 16 fixed 
+	COARSEN_X,_Y = 2,2 has fastest speed 
+	output tile size = (16*2)^2 = 32^2
+	input tile size = (16*2 + 2*8)^2 = 48^2
+	in general the ratio of output/input = (CX*CY)/((1+CX)(1+CY))
+		and thats a constantly increasing graph 
+		but it plateaus after beyond CX=CY=2
+		so there's dimnishing returns after 2,2 
+		the speedup comes from more efficient usage of halo loads
+		show this plot in the report
+	there's a second cost associated with coarsening 
+
+so coalescing is for warps and banks is for shared-memory? 
+Almost. Both are about warps. The difference is which memory the warp is accessing:
+Coalescing: applies when a warp accesses global memory. Do the 32 threads hit consecutive addresses, so it becomes one burst?
+Bank conflicts: apply when a warp accesses shared memory. Do the 32 threads hit 32 different banks?

@@ -14,6 +14,14 @@
     } while (0)
 
 
+#ifndef WARMUP_ITERS
+    #define WARMUP_ITERS 10 
+#endif
+
+#ifndef TIMED_ITERS
+    #define TIMED_ITERS 20 
+#endif
+
 #ifndef FILTER_RADIUS
     #define FILTER_RADIUS 8
 #endif 
@@ -417,7 +425,7 @@ int main(void)
                             grid, block,
                             d_N, d_P,
                             width, height,
-                            3, 20);
+                            WARMUP_ITERS, TIMED_ITERS);
             
             CUDA_CHECK(cudaMemcpy(h_tmp, d_P,
                               Npix * sizeof(float),
@@ -444,7 +452,7 @@ int main(void)
                          grid, block,
                          d_N, d_P,
                          width, height,
-                         3, 20);
+                         WARMUP_ITERS, TIMED_ITERS);
 
         printf("Reference output stored.\n\n");
     }
@@ -464,7 +472,7 @@ int main(void)
                          grid, block,
                          d_N, d_P,
                          width, height,
-                         3, 20);
+                         WARMUP_ITERS, TIMED_ITERS);
 
         CUDA_CHECK(cudaMemcpy(h_tmp, d_P,
                               Npix * sizeof(float),
@@ -484,7 +492,7 @@ int main(void)
                          grid, block,
                          d_N, d_P,
                          width, height,
-                         3, 20);
+                         WARMUP_ITERS, TIMED_ITERS);
 
         CUDA_CHECK(cudaMemcpy(h_tmp, d_P,
                               Npix * sizeof(float),
@@ -506,7 +514,7 @@ int main(void)
                         grid, block,
                         d_N, d_P,
                         width, height,
-                        3, 20);
+                        WARMUP_ITERS, TIMED_ITERS);
 
         CUDA_CHECK(cudaMemcpy(h_tmp, d_P,
                             Npix * sizeof(float),

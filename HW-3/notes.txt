@@ -54,3 +54,35 @@ warp-size = 32 explains
 	
 
 
+
+
+# PART 1 FUNCTION D 
+OPT_BLOCK_W, OPT_BLOKC_H 
+	this is the number of threads per block 
+	default is 16 x 16 = 256 threads 
+	that doesnt mean there 1024 - 256 idle threads 
+	1024 is just the maximum. 
+
+OPT_COARSEN_X OPT_COARSEN_Y 
+	outputs per thread
+	default is 4x4 = 16 outputs per thread
+
+NO OPT_* variable for this 
+output tile size per block
+	= the number of outputs per block 
+	= (OPT_BLOCK_W * OPT_COARSEN_X) * (OPT_BLOCK_H * OPT_COARSEN_Y) 
+	= (16 * 4) * (16 * 4) default
+
+OPT_TILE_W, OPT_TILE_H
+	input tile size per block
+	input_tile_size = output_tile_size + 2*r (this is the length along each dimension)
+			= (OPT_BLOCK_W * OPT_COARSEN_X + 2r) * (OPT_BLOCK_H * OPT_COARSEN_Y + 2r)
+			= (16*4 + 2*8) * (16*4 + 2*8) = 80*80
+
+For part1, function_d 
+	we use OPT_COARSEN_X=OPT_COARSEN_Y=1
+	so each thread writes only 1 output
+	and then vary OPT_BLOCK_W,OPT_BLOCK_H across 8,16,32
+	the __shared__ memory per block has a limit of 48KB
+	so using COARSEN=4 with BLOKC=32 will throw an error "too much shared memory" 
+

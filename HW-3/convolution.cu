@@ -13,6 +13,9 @@
         }                                                                     \
     } while (0)
 
+#ifndef OPT_PAD
+    #define OPT_PAD 0
+#endif
 
 #ifndef WARMUP_ITERS
     #define WARMUP_ITERS 10 
@@ -224,7 +227,9 @@ void function_c(const float *N, float *P, int width, int height)
 __global__
 void function_d(const float *N, float *P, int width, int height)
 {
-    __shared__ float tile[OPT_TILE_H][OPT_TILE_W];
+    // __shared__ float tile[OPT_TILE_H][OPT_TILE_W];
+    __shared__ float tile[OPT_TILE_H][OPT_TILE_W + OPT_PAD];
+
 
     int tx = threadIdx.x;
     int ty = threadIdx.y;
@@ -411,7 +416,7 @@ int main(void)
 
 
 
-// ############################ PART 1 functoin_d ########################################
+// ############################ PART 1 functoin_a ########################################
 #ifdef PART_1_FUNCTION_A
 {
     // benchmark results for part 1, function_a
@@ -473,7 +478,7 @@ exit(0);
 exit(0);
 #endif
 
-// ###################### PART 2 ####################################
+// ###################### PART 2 function_d ####################################
 
 #ifdef PART_2_FUNCTION_D
 {
@@ -499,6 +504,64 @@ exit(0);
 
     printf("   diff vs reference: %e\n\n",
         max_abs_diff(h_ref, h_tmp, Npix));
+}
+exit(0);
+#endif
+
+
+
+
+
+// ###################### PART 3 function_b ####################################
+
+#ifdef PART_3_FUNCTION_B
+{
+    printf("IN_TILE_DIM = %d\n", IN_TILE_DIM);
+    dim3 block(IN_TILE_DIM, IN_TILE_DIM);
+    dim3 grid((width + OUT_TILE_DIM - 1) / OUT_TILE_DIM,
+                (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM);
+
+    CUDA_CHECK(cudaMemset(d_P, 0xff, Npix * sizeof(float)));
+
+    benchmark_kernel("function_b",
+                        function_b,
+                        grid, block,
+                        d_N, d_P,
+                        width, height,
+                        WARMUP_ITERS, TIMED_ITERS);
+
+    CUDA_CHECK(cudaMemcpy(h_tmp, d_P,
+                            Npix * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+
+    printf("   diff vs reference: %e\n\n",
+            max_abs_diff(h_ref, h_tmp, Npix));
+}
+exit(0);
+#endif
+
+
+// ###################### PART 3 function_c ####################################
+
+#ifdef PART_3_FUNCTION_C
+{
+    dim3 block(TILE_DIM, TILE_DIM);
+    dim3 grid((width + TILE_DIM - 1) / TILE_DIM,
+                (height + TILE_DIM - 1) / TILE_DIM);
+
+    benchmark_kernel("function_c",
+                        function_c,
+                        grid, block,
+                        d_N, d_P,
+                        width, height,
+                        WARMUP_ITERS, TIMED_ITERS);
+
+    CUDA_CHECK(cudaMemcpy(h_tmp, d_P,
+                            Npix * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+
+    printf("   diff vs reference: %e\n\n",
+            max_abs_diff(h_ref, h_tmp, Npix));
 }
 exit(0);
 #endif

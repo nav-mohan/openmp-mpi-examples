@@ -10,8 +10,8 @@ for cy in "${SIZES[@]}"; do
 	-DPART_2_FUNCTION_D=TRUE \
 	-DOPT_COARSEN_X=$cx \
 	-DOPT_COARSEN_Y=$cy \
-	-DOPT_BLOCK_W=16 \
-	-DOPT_BLOCK_H=16 \
+	-DOPT_BLOCK_W=32 \
+	-DOPT_BLOCK_H=32 \
 	-Xptxas -O3 -O3 -arch=sm_75 convolution.cu -o convolution_hw
 
         # Only run if compilation succeeded

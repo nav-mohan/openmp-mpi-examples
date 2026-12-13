@@ -1,0 +1,42 @@
+used for image classificaiont
+### high level 
+- break up image into square patches of same size 
+- encode each square patch into fixed size vector 
+- add position information to the encoded vector to indicate where in the image this patch came from
+- pass the patches (all at once? one at a time?) into a transformer encoder? 
+- gives rise to mulitople vectors of same size 
+	- ignore all except first one 
+	- take the fiirst one and pass it into an MLP 
+	- that MLP gives probabilit of classifiication 
+- CNNs were originally SOTA for image classification 
+	- but transformers came along 
+	- CNNs were structures for images
+		- this is called inductive bias 
+			- locality i.e each pixel is correlated to nearby pixels 
+			- translational equivairantice 
+			- high frequency variation : writing letter "A" with thick pen or thin pen should be an "A"
+			- hierarchical feature learning: mirrors the human vision pathway (detector->processor)
+				- initial CNN layers are for learning colors, edges, textrues 
+				- deeper CNN layers are for learning "faces" "eyes" "legs" abstract features 
+- performance of CNNs (RESNET) and VITs:
+	- CNNs > VITs for small datasets 
+	- but VITs > CNNS for large dataset 
+	- more data is better than inducitve biases 
+- 
+
+### pretraining VIT
+- input is an image. output is a predciton which we use to evaluate loss 
+- initialize all the learnable params randomly 
+- 224 X 224 X 3 image size. dataset = (image,category) pairs 
+- break into patches of 16 x 16 x 3 patches (number of patches = 224^2 / 16^2 = 196 patches)
+- pass patches through a shared-weigth MLP to encode each patch into 512 dim vector 
+- prepend learnable params to 512 dim vctor
+- the learnable params are for clasificaton  
+- add positional encodings to each 512 dim vector so transformer-encoder knows position of each patch 
+- he says these are now 197 x 512 dim matrix but i dont understand how 196-dim-vector + learnable-params + position-encodings equals only 197 dim vector
+-  Now pass this 197 x 512 matrix into transformer encoder (12 such blocks)
+	- layer norm - for stable and quick training 
+	- multiheaded self-attention 
+	- skip network (never understood how these work)
+	- something else went over my head
+- gives a 197 x 512 matrix 

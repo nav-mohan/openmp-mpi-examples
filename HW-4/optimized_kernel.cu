@@ -96,7 +96,7 @@ __global__ void linear_kernel(const float* x, const float* weight, const float* 
 // mean and variance are computed with a shared-memory parallel reduction
 __global__ void norm_kernel(const float* x, const float* gamma, const float* beta, float* y, int rows) {
 
-    __shared__ float partial[NORM_THREADS];
+    __shared__ float buffer[NORM_THREADS]; // common shared memory for mean, variance, 
 
     int t = threadIdx.x;   // thread index within the block
     int row = blockIdx.x;  // token assigned to this block
@@ -112,17 +112,17 @@ __global__ void norm_kernel(const float* x, const float* gamma, const float* bet
     }
 
     // compute mean by parallel reduction 
-    partial[t] = sum;
+    buffer[t] = sum;
     __syncthreads();
     for (int stride = NORM_THREADS/2; stride > 0; stride/= 2) 
     {
         if (t < stride) 
         {
-            partial[t] += partial[t + stride];
+            buffer[t] += buffer[t + stride];
         }
         __syncthreads();
     }
-    float mean = partial[0]/Width;
+    float mean = buffer[0]/Width;
     __syncthreads(); 
 
     // compute variance by parallel reduction
@@ -132,17 +132,17 @@ __global__ void norm_kernel(const float* x, const float* gamma, const float* bet
         float delta = v[i] - mean;
         var += delta * delta;
     }
-    partial[t] = var;
+    buffer[t] = var;
     __syncthreads();
     for (int stride = NORM_THREADS/2; stride > 0; stride/= 2) 
     {
         if (t < stride) 
         {
-            partial[t] += partial[t + stride];
+            buffer[t] += buffer[t + stride];
         }
         __syncthreads();
     }
-    float inv_std = rsqrtf(partial[0]/Width);
+    float inv_std = rsqrtf(buffer[0]/Width);
 
     // normalize, scale and shift each feature
     for (int i = 0; i < Width/NORM_THREADS; i++) 

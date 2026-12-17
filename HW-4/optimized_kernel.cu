@@ -22,48 +22,66 @@ int blocks(int count) {
 }
 
 #define TILE 16
-// load 16x16 tiles of x and W into shared-memory for matrix-matrix product 
-// Each 16x16 thread block computes a 16x16 tile of output 
+#define COARSE 4
+
+// 2D thread-coarsening with tilting
+// each thread computes a COARSE x COARSE patch
+// each TILE x TILE thread block computes (TILE*COARSE) x (TILE*COARSE) output
 __global__ void linear_kernel(const float* x, const float* weight, const float* bias,
                               float* y, int rows, int in_features, int out_features) {
-    __shared__ float Xs[TILE][TILE];
-    __shared__ float Ws[TILE][TILE];
+    
+    __shared__ float Xs[TILE * COARSE][TILE]; // 64 tokens   x 16 k
+    __shared__ float Ws[TILE * COARSE][TILE]; // 64 features x 16 k
 
-    int tx = threadIdx.x; // local coordinate of thread 
-    int ty = threadIdx.y; // block-local coordinate of thread
-    int row  = blockIdx.y * TILE + ty; // X's row this thread loads into shared memory. output token is assigned to this thread
-    int out  = blockIdx.x * TILE + tx; // output feature assigned to this thread
-    int wrow = blockIdx.x * TILE + ty; // W's row this thread loads into shared-memory
+    int tx = threadIdx.x; // block-local coordinate x (feature)
+    int ty = threadIdx.y; // block-local coordinate y (token)
+    int col0 = blockIdx.x * TILE * COARSE; // global x-coord (feature) of this block's tile
+    int row0 = blockIdx.y * TILE * COARSE; // global y-coord (token) of this block's tile
 
-    float sum = 0.0f;
-    for (int i = 0; i < in_features; i += TILE) {
-        
-        Xs[ty][tx] = 0.0f;
-        Ws[ty][tx] = 0.0f;
+    float sum[COARSE][COARSE];
+    memset(sum, 0, sizeof(sum)); // zero the memory. just to be safe
 
-        // load X tile into shared memory
-        if (row < rows) 
+    for (int ph = 0; ph < in_features; ph += TILE) 
+    {
+        // each thread loads COARSE elements of each tile 
+        for (int c = 0; c < COARSE; c++) 
         {
-            Xs[ty][tx] = x[row * in_features + i + tx];
+            int r = ty + c*TILE; // inner-row of a tile
+            Xs[r][tx] = 0.0f;
+            Ws[r][tx] = 0.0f;
+            if (row0 + r < rows) 
+            {
+                Xs[r][tx] = x[(row0 + r) * in_features + ph + tx];
+            }
+            if (col0 + r < out_features) 
+            {
+                Ws[r][tx] = weight[(col0 + r) * in_features + ph + tx];
+            }
         }
-        
-        // load W TILE into shared memory
-        if (wrow < out_features) 
-        {
-            Ws[ty][tx] = weight[wrow * in_features + i + tx];
-        }
-
         __syncthreads(); // finished loading shared memory
 
-        // do the actual multiplication & summation
-        for (int j = 0; j < TILE; ++j) 
+        // do the actual multiplication and summation
+        for (int k = 0; k < TILE; k++) 
         {
-            sum += Xs[ty][j] * Ws[tx][j];
+            for (int i = 0; i < COARSE; i++) 
+            {
+                for (int j = 0; j < COARSE; j++) 
+                {
+                    sum[i][j] += Xs[ty + i*TILE][k]*Ws[tx + j*TILE][k];
+                }
+            }
         }
-        __syncthreads(); // finish this 16x16 tile's evaluation before loading fresh shared memory
+        __syncthreads();
     }
-    if (row < rows && out < out_features) {
-        y[row * out_features + out] = sum + bias[out];
+
+    for (int i = 0; i < COARSE; i++) {
+        int row = row0 + ty + i*TILE;
+        for (int j = 0; j < COARSE; j++) {
+            int out = col0 + tx + j*TILE;
+            if (row < rows && out < out_features) {
+                y[row * out_features + out] = sum[i][j] + bias[out];
+            }
+        }
     }
 }
 
@@ -212,13 +230,18 @@ Tensor linear(const Tensor& x, const Weights& w, const char* weight_name,
     int in_features = x.size(2), rows = x.size(0) * x.size(1);
     const Tensor& weight = parameter(w, weight_name, {out_features, in_features}, x);
     const Tensor& bias = parameter(w, bias_name, {out_features}, x);
-    TORCH_CHECK(in_features % TILE == 0, "in_features must be a multiple of ", TILE);
+
     Tensor y = at::empty({x.size(0), x.size(1), out_features}, x.options());
-    dim3 threads(TILE, TILE);
-    dim3 grid((out_features + TILE - 1) / TILE, (rows + TILE - 1) / TILE);
-    linear_kernel<<<grid, threads, 0, stream>>>(
-        x.data_ptr<float>(), weight.data_ptr<float>(), bias.data_ptr<float>(), y.data_ptr<float>(),
-        rows, in_features, out_features);
+
+TORCH_CHECK(in_features % TILE == 0, "in_features must be a multiple of TILE");
+dim3 threads(TILE, TILE);
+dim3 grid((out_features + TILE * COARSE - 1) / (TILE * COARSE),
+          (rows + TILE * COARSE - 1) / (TILE * COARSE));
+linear_kernel<<<grid, threads, 0, stream>>>(
+    x.data_ptr<float>(), weight.data_ptr<float>(), bias.data_ptr<float>(), y.data_ptr<float>(),
+    rows, in_features, out_features);
+
+
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
 }

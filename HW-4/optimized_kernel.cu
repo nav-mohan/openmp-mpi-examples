@@ -23,6 +23,8 @@ int blocks(int count) {
 
 #define TILE 16
 #define COARSE 4
+#define NORM_THREADS 256
+
 
 // 2D thread-coarsening with tilting
 // each thread computes a COARSE x COARSE patch
@@ -85,39 +87,72 @@ __global__ void linear_kernel(const float* x, const float* weight, const float* 
     }
 }
 
-// One thread normalizes all features of one token (population variance).
 // apparently, learned normalization is typical for transformers. 
 // gamma and beta are vectors of length 768 (they're actually learnable parameters but that doesnt matter for this HW)
 // y is the normalized output
 // rows is just for bounds-checking
+// one block normalizes one token (population variance)
+// each thread holds Width / NORM_THREADS = 3 features of the token
+// mean and variance are computed with a shared-memory parallel reduction
 __global__ void norm_kernel(const float* x, const float* gamma, const float* beta, float* y, int rows) {
-    int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) {
-        return;
+
+    __shared__ float partial[NORM_THREADS];
+
+    int t = threadIdx.x;   // thread index within the block
+    int row = blockIdx.x;  // token assigned to this block
+    const float* token = x + row* Width;
+
+    // each thread loads its features once. adjacent threads load adjacent addresses
+    float v[Width/NORM_THREADS];
+    float sum = 0.0f;
+    for (int i = 0; i < Width/NORM_THREADS; i++) 
+    {
+        v[i] = token[t + i*NORM_THREADS];
+        sum += v[i];
     }
 
-    // a thread operates on one row of the feature-matrix, 768 long
-    const float* token = x + row * Width;
-
-    // compute the mean of token row
-    float mean = 0.0f;
-    for (int d = 0; d < Width; ++d) {
-        mean += token[d];
+    // compute mean by parallel reduction 
+    partial[t] = sum;
+    __syncthreads();
+    for (int stride = NORM_THREADS/2; stride > 0; stride/= 2) 
+    {
+        if (t < stride) 
+        {
+            partial[t] += partial[t + stride];
+        }
+        __syncthreads();
     }
-    mean /= Width;
+    float mean = partial[0]/Width;
+    __syncthreads(); 
 
-    // compute variance, std of token row
-    float variance = 0.0f;
-    for (int d = 0; d < Width; ++d) {
-        float delta = token[d] - mean;
-        variance += delta * delta;
+    // compute variance by parallel reduction
+    float var = 0.0f;
+    for (int i = 0; i < Width/NORM_THREADS; i++) 
+    {
+        float delta = v[i] - mean;
+        var += delta * delta;
     }
-    float inv_std = rsqrtf(variance / Width + 1e-6f);
+    partial[t] = var;
+    __syncthreads();
+    for (int stride = NORM_THREADS/2; stride > 0; stride/= 2) 
+    {
+        if (t < stride) 
+        {
+            partial[t] += partial[t + stride];
+        }
+        __syncthreads();
+    }
+    float inv_std = rsqrtf(partial[0]/Width);
 
-    for (int d = 0; d < Width; ++d) {
-        y[row * Width + d] = (token[d] - mean) * inv_std * gamma[d] + beta[d];
+    // normalize, scale and shift each feature
+    for (int i = 0; i < Width/NORM_THREADS; i++) 
+    {
+        int d = t + i*NORM_THREADS;
+        y[row*Width + d] = (v[i] - mean) * inv_std*gamma[d] + beta[d];
     }
 }
+
+
 
 // QKV is [batch, token, 3, head, feature]. Scores are [batch, head, query, key].
 // thread's global coordinate is (key,query) and it computes one entry of the score table i.e the attention 
@@ -294,7 +329,7 @@ Tensor layer_norm(const Tensor& x, const Weights& w, const char* weight_name,
     const Tensor& gamma = parameter(w, weight_name, {Width}, x);
     const Tensor& beta = parameter(w, bias_name, {Width}, x);
     Tensor y = at::empty_like(x);
-    norm_kernel<<<blocks(rows), Threads, 0, stream>>>(
+    norm_kernel<<<rows, NORM_THREADS, 0, stream>>>(
         x.data_ptr<float>(), gamma.data_ptr<float>(), beta.data_ptr<float>(), y.data_ptr<float>(), rows);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;

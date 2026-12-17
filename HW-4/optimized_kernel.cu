@@ -233,14 +233,13 @@ Tensor linear(const Tensor& x, const Weights& w, const char* weight_name,
 
     Tensor y = at::empty({x.size(0), x.size(1), out_features}, x.options());
 
-TORCH_CHECK(in_features % TILE == 0, "in_features must be a multiple of TILE");
-dim3 threads(TILE, TILE);
-dim3 grid((out_features + TILE * COARSE - 1) / (TILE * COARSE),
-          (rows + TILE * COARSE - 1) / (TILE * COARSE));
-linear_kernel<<<grid, threads, 0, stream>>>(
-    x.data_ptr<float>(), weight.data_ptr<float>(), bias.data_ptr<float>(), y.data_ptr<float>(),
-    rows, in_features, out_features);
-
+    TORCH_CHECK(in_features % TILE == 0, "in_features must be a multiple of TILE");
+    dim3 threads(TILE, TILE);
+    dim3 grid((out_features + TILE * COARSE - 1) / (TILE * COARSE),
+            (rows + TILE * COARSE - 1) / (TILE * COARSE));
+    linear_kernel<<<grid, threads, 0, stream>>>(
+        x.data_ptr<float>(), weight.data_ptr<float>(), bias.data_ptr<float>(), y.data_ptr<float>(),
+        rows, in_features, out_features);
 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;

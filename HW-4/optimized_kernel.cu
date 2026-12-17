@@ -24,6 +24,7 @@ int blocks(int count) {
 #define TILE 16
 #define COARSE 4
 #define NORM_THREADS 256
+#define SOFTMAX_THREADS 256
 
 
 // 2D thread-coarsening with tilting
@@ -220,23 +221,60 @@ __global__ void score_kernel(const float* qkv, float* scores, int tokens) {
 }
 
 
+// one block normalizes one row of scores (one query of one head of one image)
+// each thread holds at most one score of the row (tokens <= 197 < SOFTMAX_THREADS)
+// the row max and the row sum are computed with shared-memory reduction trees
 __global__ void softmax_kernel(float* scores, int tokens, int rows) {
-    int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) {
-        return;
+
+    __shared__ float buffer[SOFTMAX_THREADS]; // common shared-memory for mean,variance
+
+    int t = threadIdx.x;   // key index within the row
+    int row = blockIdx.x;  // score row assigned to this block
+    float* weights = scores + row*tokens;
+
+    // each thread loads its score once, adjacenet threads load adjacnet addresses
+    float w = -INFINITY;
+    if (t < tokens) 
+    {
+        w = weights[t];
     }
-    float* weights = scores + row * tokens;
-    float largest = -INFINITY;
-    for (int j = 0; j < tokens; ++j) {
-        largest = fmaxf(largest, weights[j]);
+
+    // shared-memory reduction for max(row)
+    buffer[t] = w;
+    __syncthreads();
+    for (int stride = SOFTMAX_THREADS / 2; stride > 0; stride /= 2) 
+    {
+        if (t < stride) 
+        {
+            buffer[t] = fmaxf(buffer[t], buffer[t + stride]);
+        }
+        __syncthreads();
     }
-    float sum = 0.0f;
-    for (int j = 0; j < tokens; ++j) {
-        weights[j] = expf(weights[j] - largest);
-        sum += weights[j];
+    float largest = buffer[0];
+    __syncthreads(); // all threads have read buffer[0] before it is reused
+
+    // shared-memory reduction for sum of exponentials in a row 
+    float e = 0.0f;
+    if (t < tokens) 
+    {
+        e = expf(w - largest);
     }
-    for (int j = 0; j < tokens; ++j) {
-        weights[j] /= sum;
+    buffer[t] = e;
+    __syncthreads();
+    for (int stride = SOFTMAX_THREADS/2; stride > 0; stride/= 2) 
+    {
+        if (t < stride) 
+        {
+            buffer[t] += buffer[t + stride];
+        }
+        __syncthreads();
+    }
+    float sum = buffer[0];
+
+    // normalized weight
+    if (t < tokens) 
+    {
+        weights[t] = e / sum;
     }
 }
 
@@ -346,7 +384,8 @@ Tensor attend(const Tensor& qkv, cudaStream_t stream) {
     score_kernel<<<sgrid, sthreads, 0, stream>>>(qkv.data_ptr<float>(), scores.data_ptr<float>(), tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    softmax_kernel<<<blocks(rows), Threads, 0, stream>>>(scores.data_ptr<float>(), tokens, rows);
+    TORCH_CHECK(tokens <= SOFTMAX_THREADS, "softmax_kernel assumes tokens <= SOFTMAX_THREADS");
+    softmax_kernel<<<rows, SOFTMAX_THREADS, 0, stream>>>(scores.data_ptr<float>(), tokens, rows);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     dim3 threads(32, 8);

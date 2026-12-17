@@ -122,32 +122,68 @@ __global__ void norm_kernel(const float* x, const float* gamma, const float* bet
 // QKV is [batch, token, 3, head, feature]. Scores are [batch, head, query, key].
 // thread's global coordinate is (key,query) and it computes one entry of the score table i.e the attention 
 // between one querytoken and one key-token. adjacent threads in a warp compute adjacent keys for the same query. 
+// 2D thread-coarsening with tiling for the attention scores
+// each thread computes a COARSE x COARSE patch of scores
+// each TILE x TILE thread block computes (TILE*COARSE) x (TILE*COARSE) scores of one (batch, head)
 __global__ void score_kernel(const float* qkv, float* scores, int tokens) {
-    
-    // grid-wide indices of thread: tx = key, ty = query
-    int key = blockIdx.x * blockDim.x + threadIdx.x;
-    int query = blockIdx.y * blockDim.y + threadIdx.y;
-    
-    if (key >= tokens || query >= tokens) {
-        return;
-    }
-    
-    // blockIdx.z = batch_number * NUM_HEADS + head_number 
-    int batch = blockIdx.z / Heads, head = blockIdx.z % Heads;
 
-    // tokens = 197 (number of rows)
-    // Width = 768 (number of pixels, lenght of each token vector)
-    // 3 * Width = 2304 (length of one row of QKV matrix)
+    __shared__ float Qs[TILE * COARSE][TILE]; // 64 queries X 16 head features
+    __shared__ float Ks[TILE * COARSE][TILE]; // 64 keys X 16 head features
 
-    // (batch*tokens + query , batch*tokens + key) is the global coordinate of one image in the batch of images 
-    const float* q = qkv + (batch * tokens + query) * 3 * Width + head * HeadWidth;
-    const float* k = qkv + (batch * tokens + key) * 3 * Width + Width + head * HeadWidth;
-    float sum = 0.0f;
-    for (int d = 0; d < HeadWidth; ++d) {
-        sum += q[d] * k[d];
+    int tx = threadIdx.x; // block-local coordinate x (key)
+    int ty = threadIdx.y; // block-local coordinate y (query)
+    int col0 = blockIdx.x * TILE * COARSE; // global x-coord (key) of this block's tile
+    int row0 = blockIdx.y * TILE * COARSE; // global y-coord (query) of this block's tile
+    int batch = blockIdx.z / Heads;
+    int head = blockIdx.z % Heads;
+
+    float sum[COARSE][COARSE];
+    memset(sum, 0, sizeof(sum)); // zero the memory. just to be safe
+
+    for (int ph = 0; ph < HeadWidth; ph += TILE) 
+    {
+        // each thread loads COARSE elements of each tile
+        for (int c = 0; c < COARSE; c++) 
+        {
+            int r = ty + c*TILE; // inner-row of a tile
+            Qs[r][tx] = 0.0f;
+            Ks[r][tx] = 0.0f;
+            if (row0 + r < tokens) 
+            {
+                Qs[r][tx] = qkv[(batch * tokens + row0 + r) * 3 * Width + head * HeadWidth + ph + tx];
+            }
+            if (col0 + r < tokens) 
+            {
+                Ks[r][tx] = qkv[(batch * tokens + col0 + r) * 3 * Width + Width + head * HeadWidth + ph + tx];
+            }
+        }
+        __syncthreads(); // finished loading shared memory
+
+        // do the actual multiplication and summation
+        for (int k = 0; k < TILE; k++) 
+        {
+            for (int i = 0; i < COARSE; i++) 
+            {
+                for (int j = 0; j < COARSE; j++) 
+                {
+                    sum[i][j] += Qs[ty + i*TILE][k]*Ks[tx + j*TILE][k];
+                }
+            }
+        }
+        __syncthreads();
     }
-    scores[(blockIdx.z * tokens + query) * tokens + key] = sum / sqrtf((float)HeadWidth);
+
+    for (int i = 0; i < COARSE; i++) {
+        int query = row0 + ty + i*TILE;
+        for (int j = 0; j < COARSE; j++) {
+            int key = col0 + tx + j*TILE;
+            if (query < tokens && key < tokens) {
+                scores[(blockIdx.z * tokens + query) * tokens + key] = sum[i][j] / sqrtf((float)HeadWidth);
+            }
+        }
+    }
 }
+
 
 __global__ void softmax_kernel(float* scores, int tokens, int rows) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -268,21 +304,25 @@ Tensor attend(const Tensor& qkv, cudaStream_t stream) {
     int batch = qkv.size(0), tokens = qkv.size(1), rows = batch * Heads * tokens;
     Tensor scores = at::empty({batch, Heads, tokens, tokens}, qkv.options());
     Tensor y = at::empty({batch, tokens, Width}, qkv.options());
-    
-    // each block is made of 256 threads, laid out as 8 warps
-    dim3 threads(32, 8);
-    dim3 grid((tokens + 31) / 32, (tokens + 7) / 8, batch * Heads);
-    
-    score_kernel<<<grid, threads, 0, stream>>>(qkv.data_ptr<float>(), scores.data_ptr<float>(), tokens);
+
+    dim3 sthreads(TILE, TILE);
+    dim3 sgrid((tokens + TILE * COARSE - 1) / (TILE * COARSE),
+               (tokens + TILE * COARSE - 1) / (TILE * COARSE), batch * Heads);
+    score_kernel<<<sgrid, sthreads, 0, stream>>>(qkv.data_ptr<float>(), scores.data_ptr<float>(), tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+
     softmax_kernel<<<blocks(rows), Threads, 0, stream>>>(scores.data_ptr<float>(), tokens, rows);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    grid.x = (HeadWidth + 31) / 32;
+
+    dim3 threads(32, 8);
+    dim3 grid((HeadWidth + 31) / 32, (tokens + 7) / 8, batch * Heads);
     value_kernel<<<grid, threads, 0, stream>>>(scores.data_ptr<float>(), qkv.data_ptr<float>(),
                                                y.data_ptr<float>(), tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
 }
+
+
 }  // namespace
 
 // image: 224 X 224 RGB pixels. decomposed into tiles of 256 RGB pixels

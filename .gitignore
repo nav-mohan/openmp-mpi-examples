@@ -1,3 +1,7 @@
 HW-1/tests
 HW2/tests
 __pycache__/
+cuda_ex.c
+CUDA-CH-3
+*.nsys-rep
+*.sqlite

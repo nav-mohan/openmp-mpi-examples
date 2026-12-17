@@ -1,0 +1,375 @@
+// Read forward() at the bottom first.
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math.h>
+#include <map>
+#include <string>
+
+namespace {
+static const int Width = 768; // 256*3
+static const int Heads = 12; 
+static const int HeadWidth = Width / Heads;
+static const int Hidden = 3072; // 256*12
+static const int Threads = 256; 
+
+// each block is made of 256 threads because each tile is 256 RGB pixels 
+// so each threads handles 3 pixels RGB
+int blocks(int count) { 
+    return (count + Threads - 1) / Threads; 
+}
+
+// The supplied linear weights are [out_features, in_features].
+// Register-tiled linear: each 16x16-thread block computes a 64x64 tile of Y
+// (64 tokens x 64 output features); each thread computes a 4x4 patch.
+static const int BM = 64, BN = 64, BK = 16;   // block tile: rows x cols x k-step
+static const int TM = 4, TN = 4;              // per-thread outputs
+
+// Y = X * W^T + b.  X: [rows, in_features], W: [out_features, in_features].
+__global__ void __launch_bounds__(256)
+opt_linear_kernel(const float* __restrict__ x, const float* __restrict__ weight,
+              const float* __restrict__ bias, float* __restrict__ y,
+              int rows, int in_features, int out_features) {
+    // Tiles stored k-major (transposed) so the inner loop reads along rows/cols.
+    // +1 padding keeps the transposed stores from piling onto one bank.
+    __shared__ float Xs[BK][BM + 1];
+    __shared__ float Ws[BK][BN + 1];
+
+    const int tx = threadIdx.x, ty = threadIdx.y;   // 0..15 each
+    const int tid = ty * 16 + tx;                   // 0..255
+    const int row0 = blockIdx.y * BM;               // first token of this tile
+    const int col0 = blockIdx.x * BN;               // first output feature of this tile
+
+    float acc[TM][TN] = {};
+
+    for (int k0 = 0; k0 < in_features; k0 += BK) {
+        // Cooperative load: 64x16 of X and 64x16 of W, 4 values per thread each.
+        // Consecutive threads read consecutive k -> coalesced.
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int e = tid + i * 256;
+            int r = e >> 4;           // 0..63 : row within the tile
+            int c = e & 15;           // 0..15 : k within the tile
+            int xr = row0 + r, wr = col0 + r;
+            Xs[c][r] = (xr < rows)         ? x[(size_t)xr * in_features + k0 + c]      : 0.0f;
+            Ws[c][r] = (wr < out_features) ? weight[(size_t)wr * in_features + k0 + c] : 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            float a[TM], b[TN];
+            // Thread owns rows ty, ty+16, ty+32, ty+48 and cols tx, tx+16, tx+32, tx+48
+            // (strided so a warp reads consecutive addresses: no bank conflicts).
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) a[i] = Xs[kk][ty + 16 * i];
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) b[j] = Ws[kk][tx + 16 * j];
+            #pragma unroll
+            for (int i = 0; i < TM; ++i)
+                #pragma unroll
+                for (int j = 0; j < TN; ++j)
+                    acc[i][j] += a[i] * b[j];      // 16 FMAs per 8 shared loads
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        int r = row0 + ty + 16 * i;
+        if (r >= rows) continue;
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            int c = col0 + tx + 16 * j;
+            if (c < out_features)
+                y[(size_t)r * out_features + c] = acc[i][j] + bias[c];   // coalesced in tx
+        }
+    }
+}
+
+
+
+// Sum a value across the 32 lanes of a warp; every lane gets the total.
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v += __shfl_xor_sync(0xffffffff, v, offset);
+    return v;
+}
+
+static const int NormWarps = 8;              // tokens per 256-thread block
+static const int PerLane = Width / 32;       // 24 features per lane
+
+// One warp normalizes one token (population variance). The token's 768 values
+// stay in registers: read once (coalesced), two warp reductions, write once.
+__global__ void opt_norm_kernel(const float* __restrict__ x, const float* __restrict__ gamma,
+                            const float* __restrict__ beta, float* __restrict__ y, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * NormWarps + (threadIdx.x >> 5);
+    if (row >= rows) {
+        return;                              // the whole warp exits together
+    }
+    const float* token = x + (size_t)row * Width;
+
+    float v[PerLane];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < PerLane; ++i) {
+        v[i] = token[lane + 32 * i];         // consecutive lanes -> consecutive addresses
+        sum += v[i];
+    }
+    const float mean = warp_sum(sum) / Width;
+
+    float sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < PerLane; ++i) {
+        float d = v[i] - mean;
+        sq += d * d;
+    }
+    const float inv_std = rsqrtf(warp_sum(sq) / Width + 1e-6f);
+
+    float* out = y + (size_t)row * Width;
+    #pragma unroll
+    for (int i = 0; i < PerLane; ++i) {
+        int d = lane + 32 * i;
+        out[d] = (v[i] - mean) * inv_std * gamma[d] + beta[d];
+    }
+}
+
+
+static const int ST = 64;   // score tile: 64 queries x 64 keys
+
+// QKV is [batch, token, 3, head, feature]. Scores are [batch, head, query, key].
+// Each 16x16-thread block computes a 64x64 tile of one (batch, head) score table;
+// each thread computes 4x4 scores. The whole 64-wide head dimension is loaded at once.
+__global__ void __launch_bounds__(256)
+opt_score_kernel(const float* __restrict__ qkv, float* __restrict__ scores, int tokens) {
+    __shared__ float Qs[HeadWidth][ST + 1];   // [feature][query]  (transposed, padded)
+    __shared__ float Ks[HeadWidth][ST + 1];   // [feature][key]
+
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int tid = ty * 16 + tx;
+    const int key0 = blockIdx.x * ST, query0 = blockIdx.y * ST;
+    const int batch = blockIdx.z / Heads, head = blockIdx.z % Heads;
+    const float* base = qkv + (size_t)batch * tokens * 3 * Width + head * HeadWidth;
+
+    // Load 64 tokens x 64 features of Q and of K: 16 values per thread each.
+    // Consecutive threads read consecutive features -> coalesced 256-byte rows.
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int e = tid + i * 256;
+        int r = e >> 6;          // token within tile, 0..63
+        int d = e & 63;          // feature within head, 0..63
+        int q = query0 + r, k = key0 + r;
+        Qs[d][r] = (q < tokens) ? base[(size_t)q * 3 * Width + d]         : 0.0f;
+        Ks[d][r] = (k < tokens) ? base[(size_t)k * 3 * Width + Width + d] : 0.0f;
+    }
+    __syncthreads();
+
+    float acc[4][4] = {};
+    #pragma unroll 16
+    for (int d = 0; d < HeadWidth; ++d) {
+        float a[4], b[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) a[i] = Qs[d][ty + 16 * i];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) b[j] = Ks[d][tx + 16 * j];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                acc[i][j] += a[i] * b[j];
+    }
+
+    const float scale = 0.125f;   // 1/sqrt(64), exact in FP32
+    float* out = scores + (size_t)blockIdx.z * tokens * tokens;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int q = query0 + ty + 16 * i;
+        if (q >= tokens) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int k = key0 + tx + 16 * j;
+            if (k < tokens) out[(size_t)q * tokens + k] = acc[i][j] * scale;   // coalesced in tx
+        }
+    }
+}
+
+
+__global__ void opt_softmax_kernel(float* scores, int tokens, int rows) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    float* weights = scores + row * tokens;
+    float largest = -INFINITY;
+    for (int j = 0; j < tokens; ++j) {
+        largest = fmaxf(largest, weights[j]);
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < tokens; ++j) {
+        weights[j] = expf(weights[j] - largest);
+        sum += weights[j];
+    }
+    for (int j = 0; j < tokens; ++j) {
+        weights[j] /= sum;
+    }
+}
+
+__global__ void opt_value_kernel(const float* weights, const float* qkv, float* y, int tokens) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int query = blockIdx.y * blockDim.y + threadIdx.y;
+    if (d >= HeadWidth || query >= tokens) {
+        return;
+    }
+    int batch = blockIdx.z / Heads, head = blockIdx.z % Heads;
+    const float* row = weights + (blockIdx.z * tokens + query) * tokens;
+    float sum = 0.0f;
+    for (int key = 0; key < tokens; ++key) {
+        int v = (batch * tokens + key) * 3 * Width + 2 * Width + head * HeadWidth + d;
+        sum += row[key] * qkv[v];
+    }
+    y[(batch * tokens + query) * Width + head * HeadWidth + d] = sum;
+}
+
+// activation function. 
+// a thread applies the activation-function to one cell of the latent-matrix
+// taht cell was originally a pixel in the feature-matrix but it has since 
+// been multiplied by the weight-matrix so its a component of a latent-vector
+// ofcourse, this has all been linearized into a 1D array long back even before encoding
+__global__ void opt_gelu_kernel(float* x, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {
+        x[i] = 0.5f * x[i] * (1.0f + erff(x[i] / sqrtf(2.0f)));
+    }
+}
+
+// used for skip connections. add the input to the output
+// this has all been linearized into a 1D array long back even before encoding
+// why is it called "branch"?
+__global__ void opt_add_kernel(const float* skip, float* branch, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x; // thread-id of this thread 
+    if (i < size) {// threads within a block outside the image-boundary
+        branch[i] += skip[i];
+    }
+}
+
+// PyTorch host code: look up tensors, allocate outputs, and launch the CUDA kernels above.
+typedef at::Tensor Tensor;
+typedef std::map<std::string, Tensor> Weights;
+
+const Tensor& parameter(const Weights& w, const char* name, at::IntArrayRef shape,
+                        const Tensor& x) {
+    const Tensor& t = w.at(name);
+    TORCH_CHECK(t.sizes() == shape && t.device() == x.device() && t.is_contiguous() &&
+                t.scalar_type() == at::kFloat, "Invalid block parameter: ", name);
+    return t;
+}
+
+// linear-layer multiplies each row by the weight matrix
+// matrix-matrix multipliacation (likely room for optimization)
+Tensor linear(const Tensor& x, const Weights& w, const char* weight_name,
+              const char* bias_name, int out_features, cudaStream_t stream) {
+    int in_features = x.size(2), rows = x.size(0) * x.size(1);
+    const Tensor& weight = parameter(w, weight_name, {out_features, in_features}, x);
+    const Tensor& bias = parameter(w, bias_name, {out_features}, x);
+    TORCH_CHECK(in_features % BK == 0, "in_features must be a multiple of ", BK);
+    Tensor y = at::empty({x.size(0), x.size(1), out_features}, x.options());
+    dim3 threads(16, 16);
+    dim3 grid((out_features + BN - 1) / BN, (rows + BM - 1) / BM);
+    opt_linear_kernel<<<grid, threads, 0, stream>>>(
+        x.data_ptr<float>(), weight.data_ptr<float>(), bias.data_ptr<float>(), y.data_ptr<float>(),
+        rows, in_features, out_features);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}
+
+
+// layer-norm for normalizing the input feature-vector
+// opertes on one row at a time 
+// rescales each row to mean = 0, std = 1
+// each row is the feature-vector of a tile. (second dimension of the feature-matrix)
+// normalizes each row, hence called layer-norm
+// normalizing on the zeroth axis (16) is batch-normalization 
+// but why does this normalization have learned parameters (Weights)? apparently its typical for transformers to use learned nomralization
+Tensor layer_norm(const Tensor& x, const Weights& w, const char* weight_name,
+                  const char* bias_name, cudaStream_t stream) {
+    int rows = x.size(0) * x.size(1);
+    const Tensor& gamma = parameter(w, weight_name, {Width}, x);
+    const Tensor& beta = parameter(w, bias_name, {Width}, x);
+    Tensor y = at::empty_like(x);
+opt_norm_kernel<<<(rows + NormWarps - 1) / NormWarps, NormWarps * 32, 0, stream>>>(
+    x.data_ptr<float>(), gamma.data_ptr<float>(), beta.data_ptr<float>(), y.data_ptr<float>(), rows);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}
+
+Tensor attend(const Tensor& qkv, cudaStream_t stream) {
+    int batch = qkv.size(0), tokens = qkv.size(1), rows = batch * Heads * tokens;
+    Tensor scores = at::empty({batch, Heads, tokens, tokens}, qkv.options());
+    Tensor y = at::empty({batch, tokens, Width}, qkv.options());
+
+    dim3 sthreads(16, 16);
+    dim3 sgrid((tokens + ST - 1) / ST, (tokens + ST - 1) / ST, batch * Heads);
+    opt_score_kernel<<<sgrid, sthreads, 0, stream>>>(qkv.data_ptr<float>(), scores.data_ptr<float>(), tokens);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    opt_softmax_kernel<<<blocks(rows), Threads, 0, stream>>>(scores.data_ptr<float>(), tokens, rows);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    dim3 vthreads(32, 8);
+    dim3 vgrid((HeadWidth + 31) / 32, (tokens + 7) / 8, batch * Heads);
+    opt_value_kernel<<<vgrid, vthreads, 0, stream>>>(scores.data_ptr<float>(), qkv.data_ptr<float>(),
+                                                 y.data_ptr<float>(), tokens);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}
+
+
+}  // namespace
+
+// image: 224 X 224 RGB pixels. decomposed into tiles of 256 RGB pixels
+// 16 tiles across, 16 tiles down (196 tiles in total). 
+// each tile is linearized into a 1D array, and has a classification token at zeroth index
+// x is the batch of image patches, a 3D array of size [16,197,768] 
+// 197 rows, 768 columns. each row is the feature-vector of dimension 768
+// so x is the feature-matrix that gets passed into the encoder
+
+at::Tensor forward(at::Tensor x, const std::map<std::string, at::Tensor>& weights) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kFloat && x.is_contiguous() && x.dim() == 3,
+                "Expected contiguous CUDA FP32 [batch, token, feature]");
+    TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 16 && x.size(1) >= 1 && x.size(1) <= 197 &&
+                x.size(2) == Width, "Expected B=1..16, L=1..197, E=768");
+    c10::cuda::CUDAGuard device(x.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+
+// First branch: normalize, project Q/K/V, attend, project back, add the original input.
+    
+    // normalize the input feature-matrix (actually just one long array)
+    // note" this normalization has learned parameters as well. 
+    Tensor n1 = layer_norm(x, weights, "ln_1.weight", "ln_1.bias", stream); 
+
+    Tensor qkv = linear(n1, weights, "self_attention.in_proj_weight", "self_attention.in_proj_bias", 3 * Width, stream);
+
+    Tensor context = attend(qkv, stream);
+
+    Tensor h = linear(context, weights, "self_attention.out_proj.weight", "self_attention.out_proj.bias", Width, stream);
+
+    opt_add_kernel<<<blocks(h.numel()), Threads, 0, stream>>>(x.data_ptr<float>(), h.data_ptr<float>(), h.numel());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+// Second branch: normalize, expand, activate, project back, add the first branch's result.
+
+
+    Tensor n2 = layer_norm(h, weights, "ln_2.weight", "ln_2.bias", stream);
+    Tensor hidden = linear(n2, weights, "mlp.0.weight", "mlp.0.bias", Hidden, stream);
+    opt_gelu_kernel<<<blocks(hidden.numel()), Threads, 0, stream>>>(hidden.data_ptr<float>(), hidden.numel());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    Tensor y = linear(hidden, weights, "mlp.3.weight", "mlp.3.bias", Width, stream);
+    opt_add_kernel<<<blocks(y.numel()), Threads, 0, stream>>>(h.data_ptr<float>(), y.data_ptr<float>(), y.numel());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}

@@ -143,7 +143,7 @@ __global__ void norm_kernel(const float* x, const float* gamma, const float* bet
         }
         __syncthreads();
     }
-    float inv_std = rsqrtf(buffer[0]/Width);
+    float inv_std = rsqrtf(buffer[0]/Width 1e-6f);
 
     // normalize, scale and shift each feature
     for (int i = 0; i < Width/NORM_THREADS; i++) 

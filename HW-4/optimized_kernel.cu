@@ -9,12 +9,14 @@
 #include <string>
 
 namespace {
-static const int Width = 768;
-static const int Heads = 12;
+static const int Width = 768; // 256*3
+static const int Heads = 12; 
 static const int HeadWidth = Width / Heads;
-static const int Hidden = 3072;
-static const int Threads = 256;
+static const int Hidden = 3072; // 256*12
+static const int Threads = 256; 
 
+// each block is made of 256 threads because each tile is 256 RGB pixels 
+// so each threads handles 3 pixels RGB
 int blocks(int count) { 
     return (count + Threads - 1) / Threads; 
 }
@@ -37,36 +39,60 @@ __global__ void linear_kernel(const float* x, const float* weight, const float* 
 }
 
 // One thread normalizes all features of one token (population variance).
+// apparently, learned normalization is typical for transformers. 
+// gamma and beta are vectors of length 768 (they're actually learnable parameters but that doesnt matter for this HW)
+// y is the normalized output
+// rows is just for bounds-checking
 __global__ void norm_kernel(const float* x, const float* gamma, const float* beta, float* y, int rows) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) {
         return;
     }
+
+    // a thread operates on one row of the feature-matrix, 768 long
     const float* token = x + row * Width;
+
+    // compute the mean of token row
     float mean = 0.0f;
     for (int d = 0; d < Width; ++d) {
         mean += token[d];
     }
     mean /= Width;
+
+    // compute variance, std of token row
     float variance = 0.0f;
     for (int d = 0; d < Width; ++d) {
         float delta = token[d] - mean;
         variance += delta * delta;
     }
     float inv_std = rsqrtf(variance / Width + 1e-6f);
+
     for (int d = 0; d < Width; ++d) {
         y[row * Width + d] = (token[d] - mean) * inv_std * gamma[d] + beta[d];
     }
 }
 
 // QKV is [batch, token, 3, head, feature]. Scores are [batch, head, query, key].
+// thread's global coordinate is (key,query) and it computes one entry of the score table i.e the attention 
+// between one querytoken and one key-token. adjacent threads in a warp compute adjacent keys for the same query. 
 __global__ void score_kernel(const float* qkv, float* scores, int tokens) {
+    
+    // grid-wide indices of thread: tx = key, ty = query
     int key = blockIdx.x * blockDim.x + threadIdx.x;
     int query = blockIdx.y * blockDim.y + threadIdx.y;
+    
     if (key >= tokens || query >= tokens) {
         return;
     }
+    
+    // blockIdx.z = batch_number * NUM_HEADS + head_number 
     int batch = blockIdx.z / Heads, head = blockIdx.z % Heads;
+
+    // tokens = 197 (number of rows)
+    // Width = 768 (number of pixels, lenght of each token vector)
+    // 3 * Width = 2304 (length of one row of QKV matrix)
+
+    // (batch*tokens + query , batch*tokens + key) is the global coordinate of one image in the batch of images 
     const float* q = qkv + (batch * tokens + query) * 3 * Width + head * HeadWidth;
     const float* k = qkv + (batch * tokens + key) * 3 * Width + Width + head * HeadWidth;
     float sum = 0.0f;
@@ -112,6 +138,11 @@ __global__ void value_kernel(const float* weights, const float* qkv, float* y, i
     y[(batch * tokens + query) * Width + head * HeadWidth + d] = sum;
 }
 
+// activation function. 
+// a thread applies the activation-function to one cell of the latent-matrix
+// taht cell was originally a pixel in the feature-matrix but it has since 
+// been multiplied by the weight-matrix so its a component of a latent-vector
+// ofcourse, this has all been linearized into a 1D array long back even before encoding
 __global__ void gelu_kernel(float* x, int size) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < size) {
@@ -119,8 +150,15 @@ __global__ void gelu_kernel(float* x, int size) {
     }
 }
 
+// used for skip connections. add the input to the output
+// this has all been linearized into a 1D array long back even before encoding
+// why is it called "branch"?
 __global__ void add_kernel(const float* skip, float* branch, int size) {
+    
+    // thread-id of this thread 
     int i = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    // threads within a block outside the image-boundary
     if (i < size) {
         branch[i] += skip[i];
     }
@@ -138,6 +176,8 @@ const Tensor& parameter(const Weights& w, const char* name, at::IntArrayRef shap
     return t;
 }
 
+// linear-layer multiplies each row by the weight matrix
+// matrix-matrix multipliacation (likely room for optimization)
 Tensor linear(const Tensor& x, const Weights& w, const char* weight_name,
               const char* bias_name, int out_features, cudaStream_t stream) {
     int in_features = x.size(2), rows = x.size(0) * x.size(1);
@@ -151,6 +191,13 @@ Tensor linear(const Tensor& x, const Weights& w, const char* weight_name,
     return y;
 }
 
+// layer-norm for normalizing the input feature-vector
+// opertes on one row at a time 
+// rescales each row to mean = 0, std = 1
+// each row is the feature-vector of a tile. (second dimension of the feature-matrix)
+// normalizes each row, hence called layer-norm
+// normalizing on the zeroth axis (16) is batch-normalization 
+// but why does this normalization have learned parameters (Weights)? apparently its typical for transformers to use learned nomralization
 Tensor layer_norm(const Tensor& x, const Weights& w, const char* weight_name,
                   const char* bias_name, cudaStream_t stream) {
     int rows = x.size(0) * x.size(1);
@@ -167,8 +214,11 @@ Tensor attend(const Tensor& qkv, cudaStream_t stream) {
     int batch = qkv.size(0), tokens = qkv.size(1), rows = batch * Heads * tokens;
     Tensor scores = at::empty({batch, Heads, tokens, tokens}, qkv.options());
     Tensor y = at::empty({batch, tokens, Width}, qkv.options());
+    
+    // each block is made of 256 threads, laid out as 8 warps
     dim3 threads(32, 8);
     dim3 grid((tokens + 31) / 32, (tokens + 7) / 8, batch * Heads);
+    
     score_kernel<<<grid, threads, 0, stream>>>(qkv.data_ptr<float>(), scores.data_ptr<float>(), tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     softmax_kernel<<<blocks(rows), Threads, 0, stream>>>(scores.data_ptr<float>(), tokens, rows);
@@ -181,6 +231,13 @@ Tensor attend(const Tensor& qkv, cudaStream_t stream) {
 }
 }  // namespace
 
+// image: 224 X 224 RGB pixels. decomposed into tiles of 256 RGB pixels
+// 16 tiles across, 16 tiles down (196 tiles in total). 
+// each tile is linearized into a 1D array, and has a classification token at zeroth index
+// x is the batch of image patches, a 3D array of size [16,197,768] 
+// 197 rows, 768 columns. each row is the feature-vector of dimension 768
+// so x is the feature-matrix that gets passed into the encoder
+
 at::Tensor forward(at::Tensor x, const std::map<std::string, at::Tensor>& weights) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kFloat && x.is_contiguous() && x.dim() == 3,
                 "Expected contiguous CUDA FP32 [batch, token, feature]");
@@ -189,15 +246,23 @@ at::Tensor forward(at::Tensor x, const std::map<std::string, at::Tensor>& weight
     c10::cuda::CUDAGuard device(x.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
 
-    // First branch: normalize, project Q/K/V, attend, project back, add the original input.
-    Tensor n1 = layer_norm(x, weights, "ln_1.weight", "ln_1.bias", stream);
+// First branch: normalize, project Q/K/V, attend, project back, add the original input.
+    
+    // normalize the input feature-matrix (actually just one long array)
+    // note" this normalization has learned parameters as well. 
+    Tensor n1 = layer_norm(x, weights, "ln_1.weight", "ln_1.bias", stream); 
+
     Tensor qkv = linear(n1, weights, "self_attention.in_proj_weight", "self_attention.in_proj_bias", 3 * Width, stream);
+
     Tensor context = attend(qkv, stream);
+
     Tensor h = linear(context, weights, "self_attention.out_proj.weight", "self_attention.out_proj.bias", Width, stream);
+
     add_kernel<<<blocks(h.numel()), Threads, 0, stream>>>(x.data_ptr<float>(), h.data_ptr<float>(), h.numel());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    // Second branch: normalize, expand, activate, project back, add the first branch's result.
+// Second branch: normalize, expand, activate, project back, add the first branch's result.
+
     Tensor n2 = layer_norm(h, weights, "ln_2.weight", "ln_2.bias", stream);
     Tensor hidden = linear(n2, weights, "mlp.0.weight", "mlp.0.bias", Hidden, stream);
     gelu_kernel<<<blocks(hidden.numel()), Threads, 0, stream>>>(hidden.data_ptr<float>(), hidden.numel());

@@ -33,13 +33,13 @@ int blocks(int count) {
 __global__ void linear_kernel(const float* x, const float* weight, const float* bias,
                               float* y, int rows, int in_features, int out_features) {
     
-    __shared__ float Xs[TILE * COARSE][TILE]; // 64 tokens   x 16 k
-    __shared__ float Ws[TILE * COARSE][TILE]; // 64 features x 16 k
+    __shared__ float Xs[COARSE*TILE][TILE]; // 64 tokens   x 16 k
+    __shared__ float Ws[COARSE*TILE][TILE]; // 64 features x 16 k
 
     int tx = threadIdx.x; // block-local coordinate x (feature)
     int ty = threadIdx.y; // block-local coordinate y (token)
-    int col0 = blockIdx.x * TILE * COARSE; // global x-coord (feature) of this block's tile
-    int row0 = blockIdx.y * TILE * COARSE; // global y-coord (token) of this block's tile
+    int col0 = blockIdx.x * COARSE*TILE; // global x-coord (feature) of this block's tile
+    int row0 = blockIdx.y * COARSE*TILE; // global y-coord (token) of this block's tile
 
     float sum[COARSE][COARSE];
     memset(sum, 0, sizeof(sum)); // zero the memory. just to be safe
@@ -163,13 +163,13 @@ __global__ void norm_kernel(const float* x, const float* gamma, const float* bet
 // each TILE x TILE thread block computes (TILE*COARSE) x (TILE*COARSE) scores of one (batch, head)
 __global__ void score_kernel(const float* qkv, float* scores, int tokens) {
 
-    __shared__ float Qs[TILE * COARSE][TILE]; // 64 queries X 16 head features
-    __shared__ float Ks[TILE * COARSE][TILE]; // 64 keys X 16 head features
+    __shared__ float Qs[COARSE*TILE][TILE]; // 64 queries X 16 head features
+    __shared__ float Ks[COARSE*TILE][TILE]; // 64 keys X 16 head features
 
     int tx = threadIdx.x; // block-local coordinate x (key)
     int ty = threadIdx.y; // block-local coordinate y (query)
-    int col0 = blockIdx.x * TILE * COARSE; // global x-coord (key) of this block's tile
-    int row0 = blockIdx.y * TILE * COARSE; // global y-coord (query) of this block's tile
+    int col0 = blockIdx.x * COARSE*TILE; // global x-coord (key) of this block's tile
+    int row0 = blockIdx.y * COARSE*TILE; // global y-coord (query) of this block's tile
     int batch = blockIdx.z / Heads;
     int head = blockIdx.z % Heads;
 
@@ -242,7 +242,7 @@ __global__ void softmax_kernel(float* scores, int tokens, int rows) {
     // shared-memory reduction for max(row)
     buffer[t] = w;
     __syncthreads();
-    for (int stride = SOFTMAX_THREADS / 2; stride > 0; stride /= 2) 
+    for (int stride = SOFTMAX_THREADS/2; stride > 0; stride/= 2) 
     {
         if (t < stride) 
         {
@@ -344,8 +344,7 @@ Tensor linear(const Tensor& x, const Weights& w, const char* weight_name,
 
     TORCH_CHECK(in_features % TILE == 0, "in_features must be a multiple of TILE");
     dim3 threads(TILE, TILE);
-    dim3 grid((out_features + TILE * COARSE - 1) / (TILE * COARSE),
-            (rows + TILE * COARSE - 1) / (TILE * COARSE));
+    dim3 grid((out_features + COARSE*TILE - 1) / (COARSE*TILE), (rows + COARSE*TILE - 1) / (COARSE*TILE));
     linear_kernel<<<grid, threads, 0, stream>>>(
         x.data_ptr<float>(), weight.data_ptr<float>(), bias.data_ptr<float>(), y.data_ptr<float>(),
         rows, in_features, out_features);
@@ -379,8 +378,7 @@ Tensor attend(const Tensor& qkv, cudaStream_t stream) {
     Tensor y = at::empty({batch, tokens, Width}, qkv.options());
 
     dim3 sthreads(TILE, TILE);
-    dim3 sgrid((tokens + TILE * COARSE - 1) / (TILE * COARSE),
-               (tokens + TILE * COARSE - 1) / (TILE * COARSE), batch * Heads);
+    dim3 sgrid((tokens + COARSE*TILE - 1) / (COARSE*TILE), (tokens + COARSE*TILE - 1) / (COARSE*TILE), batch * Heads);
     score_kernel<<<sgrid, sthreads, 0, stream>>>(qkv.data_ptr<float>(), scores.data_ptr<float>(), tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -390,8 +388,7 @@ Tensor attend(const Tensor& qkv, cudaStream_t stream) {
 
     dim3 threads(32, 8);
     dim3 grid((HeadWidth + 31) / 32, (tokens + 7) / 8, batch * Heads);
-    value_kernel<<<grid, threads, 0, stream>>>(scores.data_ptr<float>(), qkv.data_ptr<float>(),
-                                               y.data_ptr<float>(), tokens);
+    value_kernel<<<grid, threads, 0, stream>>>(scores.data_ptr<float>(), qkv.data_ptr<float>(), y.data_ptr<float>(), tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
 }
